@@ -1,0 +1,6 @@
+__pycache__/
+.DS_Store
+*.pth
+coco_subset/
+*.zip
+.venv/

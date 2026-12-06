@@ -1,0 +1,411 @@
+diff --git a/engine/rtv4/hybrid_encoder.py b/engine/rtv4/hybrid_encoder.py
+index 4f3bc16..7ecf4dd 100644
+--- a/engine/rtv4/hybrid_encoder.py
++++ b/engine/rtv4/hybrid_encoder.py
+@@ -242,7 +242,7 @@ class TransformerEncoderLayer(nn.Module):
+ 
+     @staticmethod
+     def with_pos_embed(tensor, pos_embed):
+-        return tensor if pos_embed is None else tensor + pos_embed
++        return tensor if pos_embed is None else tensor + pos_embed.to(tensor)
+ 
+     def forward(self, src, src_mask=None, pos_embed=None) -> torch.Tensor:
+         residual = src
+diff --git a/engine/rtv4/rtv4_criterion.py b/engine/rtv4/rtv4_criterion.py
+index 0c221d5..9f0a2f7 100644
+--- a/engine/rtv4/rtv4_criterion.py
++++ b/engine/rtv4/rtv4_criterion.py
+@@ -323,7 +323,7 @@ class RTv4Criterion(nn.Module):
+         assert loss in loss_map, f'do you really want to compute {loss} loss?'
+         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
+ 
+-    def forward(self, outputs, targets, **kwargs):
++    def forward(self, outputs, targets, *, return_raw_distill=False, **kwargs):
+         """ This performs the loss computation.
+         Parameters:
+              outputs: dict of tensors, see the output specification of the model for the format
+@@ -368,12 +368,14 @@ class RTv4Criterion(nn.Module):
+             torch.distributed.all_reduce(num_boxes)
+         num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
+ 
++        raw_distill = None
+         # Compute all the requested losses, main loss
+         losses = {}
+         for loss_name in self.losses:
+             # TODO, indices and num_box are different from RT-DETRv2
+             if loss_name == 'distill':
+                 l_dict = self.get_loss(loss_name, outputs, targets, None, None, **kwargs)
++                raw_distill = l_dict.get('loss_distill')
+                 if 'loss_distill' in l_dict and l_dict['loss_distill'] != 0:
+                     dynamic_weight = self._get_distillation_weight_for_epoch()
+                     l_dict['loss_distill'] = l_dict['loss_distill'] * dynamic_weight
+@@ -476,6 +478,8 @@ class RTv4Criterion(nn.Module):
+ 
+         # For debugging Objects365 pre-train.
+         losses = {k: torch.nan_to_num(v, nan=0.0) for k, v in losses.items()}
++        if return_raw_distill:
++            return losses, raw_distill
+         return losses
+ 
+     def get_loss_meta_info(self, loss, outputs, targets, indices):
+diff --git a/engine/solver/det_engine.py b/engine/solver/det_engine.py
+index 6f7d055..eb079c0 100644
+--- a/engine/solver/det_engine.py
++++ b/engine/solver/det_engine.py
+@@ -8,6 +8,7 @@ Copyright (c) 2024 The DEIM Authors. All Rights Reserved.
+ 
+ import sys
+ import math
++import time
+ from typing import Iterable
+ 
+ import torch
+@@ -15,6 +16,8 @@ import torch.amp
+ from torch.utils.tensorboard import SummaryWriter
+ from torch.cuda.amp.grad_scaler import GradScaler
+ 
++from .gam import GAMExperiment, is_aifi
++
+ from ..optim import ModelEMA, Warmup
+ from ..data import CocoEvaluator
+ from ..misc import MetricLogger, SmoothedValue, dist_utils
+@@ -32,7 +35,7 @@ def _compute_encoder_transformer_grad_percentage(model: torch.nn.Module) -> floa
+         val = grad.detach().abs().sum().item()
+         total_l1 += val
+         # Support both DDP ('module.') and non-DDP naming
+-        if name.startswith('module.encoder.encoder'):
++        if is_aifi(name):
+             enc_l1 += val
+     if total_l1 <= 0.0 or not math.isfinite(total_l1):
+         return 0.0
+@@ -60,6 +63,13 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
+     cur_iters = epoch * len(data_loader)
+ 
+     teacher_model = kwargs.get('teacher_model', None)
++    gam = kwargs.get('gam')
++    if gam is None:
++        gam = GAMExperiment({})
++    gam.start_epoch(model, optimizer)
++    if gam.enabled and device.type == 'cuda':
++        torch.cuda.reset_peak_memory_stats(device)
++    epoch_start = time.perf_counter()
+ 
+     for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+         samples = samples.to(device)
+@@ -88,10 +98,11 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
+                 dist_utils.save_on_master(new_state, "./NaN.pth")
+ 
+             with torch.autocast(device_type=str(device), enabled=False):
+-                loss_dict = criterion(outputs, targets, **metas)
++                loss_dict, correction = gam.losses(criterion, outputs, targets, metas, scaler, metric_logger)
+ 
+             loss = sum(loss_dict.values())
+             scaler.scale(loss).backward()
++            gam.apply_correction(correction, scaler)
+ 
+             if max_norm > 0:
+                 scaler.unscale_(optimizer)
+@@ -111,11 +122,12 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
+         else:
+             outputs = model(samples, targets=targets,
+                             teacher_encoder_output=teacher_encoder_output_for_distillation) # NEW kwarg
+-            loss_dict = criterion(outputs, targets, **metas)
++            loss_dict, correction = gam.losses(criterion, outputs, targets, metas, None, metric_logger)
+ 
+             loss : torch.Tensor = sum(loss_dict.values())
+             optimizer.zero_grad()
+             loss.backward()
++            gam.apply_correction(correction, None)
+ 
+             # Collect gradient
+             if dist_utils.is_main_process() and hasattr(criterion, 'distill_adaptive_params') and \
+@@ -159,7 +171,16 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
+ 
+     # gather the stats from all processes
+     metric_logger.synchronize_between_processes()
+-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}, encoder_grad_percentages
++    stats = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
++    if gam.enabled:
++        stats['epoch_seconds'] = time.perf_counter() - epoch_start
++        stats['gradient_probes'] = gam.probe_records
++        stats['gradient_probe_count'] = gam.probe_count
++        stats['gradient_probe_seconds'] = gam.probe_seconds
++        if device.type == 'cuda':
++            stats['peak_allocated_mib'] = torch.cuda.max_memory_allocated(device) / 1024**2
++            stats['peak_reserved_mib'] = torch.cuda.max_memory_reserved(device) / 1024**2
++    return stats, encoder_grad_percentages
+ 
+ 
+ @torch.no_grad()
+diff --git a/engine/solver/det_solver.py b/engine/solver/det_solver.py
+index 7ea7f0d..2d77a9e 100644
+--- a/engine/solver/det_solver.py
++++ b/engine/solver/det_solver.py
+@@ -17,11 +17,24 @@ from ..misc import dist_utils, stats
+ 
+ from ._solver import BaseSolver
+ from .det_engine import train_one_epoch, evaluate
++from .gam import GAMExperiment
+ from ..optim.lr_scheduler import FlatCosineLRScheduler
+ 
+ 
+ class DetSolver(BaseSolver):
+ 
++    def train(self):
++        params = getattr(self.cfg.criterion, 'distill_adaptive_params', None) or {}
++        self.gam = GAMExperiment(params.get('experiment', {}))
++        if self.gam.enabled and (not params.get('enabled') or dist_utils.get_world_size() != 1):
++            raise ValueError('GAM experiments require magnitude GAM and one training process.')
++        super().train()
++
++    def load_state_dict(self, state):
++        super().load_state_dict(state)
++        if 'gam_lambda' in state:
++            self.criterion.weight_dict['loss_distill'] = state['gam_lambda']
++
+     def fit(self, ):
+         self.train()
+         args = self.cfg
+@@ -89,6 +102,7 @@ class DetSolver(BaseSolver):
+                 scaler=self.scaler,
+                 lr_warmup_scheduler=self.lr_warmup_scheduler,
+                 writer=self.writer,
++                gam=self.gam,
+                 teacher_model=self.teacher_model, # NEW: Pass teacher model to train_one_epoch
+             )
+ 
+@@ -138,6 +152,8 @@ class DetSolver(BaseSolver):
+ 
+                 if abs(new_weight - current_weight) > 0:
+                     self.criterion.weight_dict['loss_distill'] = new_weight
++                train_stats['gam_aifi_ratio_pct'] = avg_percentage
++                train_stats['gam_lambda_next'] = new_weight
+                 print(f"Epoch {epoch}: avg encoder grad {avg_percentage:.2f}% | distill {current_weight:.6f} -> {new_weight:.6f} ({reason})")
+ 
+             if self.output_dir and epoch < self.train_dataloader.collate_fn.stop_epoch:
+@@ -149,6 +165,7 @@ class DetSolver(BaseSolver):
+                     dist_utils.save_on_master(self.state_dict(), checkpoint_path)
+ 
+             module = self.ema.module if self.ema else self.model
++            eval_start = time.perf_counter()
+             test_stats, coco_evaluator = evaluate(
+                 module,
+                 self.criterion,
+@@ -157,6 +174,8 @@ class DetSolver(BaseSolver):
+                 self.evaluator,
+                 self.device
+             )
++            if self.gam.enabled:
++                train_stats['eval_seconds'] = time.perf_counter() - eval_start
+ 
+             # TODO
+             for k in test_stats:
+@@ -254,4 +273,6 @@ class DetSolver(BaseSolver):
+                 v = dist_utils.de_parallel(v)
+                 state[k] = v.state_dict()
+ 
++        if hasattr(self, 'criterion') and 'loss_distill' in self.criterion.weight_dict:
++            state['gam_lambda'] = self.criterion.weight_dict['loss_distill']
+         return state
+\ No newline at end of file
+diff --git a/engine/solver/gam.py b/engine/solver/gam.py
+new file mode 100644
+index 0000000..0ad11f4
+--- /dev/null
++++ b/engine/solver/gam.py
+@@ -0,0 +1,195 @@
++"""Single-GPU gradient measurements and training-time GAM experiments."""
++
++import math
++import time
++
++import torch
++
++
++def is_aifi(name):
++    return name.removeprefix('module.').startswith('encoder.encoder.')
++
++
++def objective_gradients(detection, dsi, parameters, scale):
++    # A retained graph lets the ordinary full-model backward handle every parameter.
++    return tuple(
++        tuple(None if grad is None else grad.detach().float() / scale for grad in
++              torch.autograd.grad(loss * scale, parameters, retain_graph=True, allow_unused=True))
++        for loss in (detection, dsi)
++    )
++
++
++def gradient_geometry(g_det, g_dsi):
++    shared = [(det, dsi) for det, dsi in zip(g_det, g_dsi) if det is not None and dsi is not None]
++    if not shared:
++        return None, None
++    summary = torch.stack([
++        torch.stack(((det * dsi).sum(), det.square().sum(), dsi.square().sum()))
++        for det, dsi in shared
++    ]).sum(dim=0)
++    dot, det_sq, dsi_sq = summary.tolist()
++    if not all(map(math.isfinite, (dot, det_sq, dsi_sq))):
++        return None, None
++    det_norm, dsi_norm = math.sqrt(det_sq), math.sqrt(dsi_sq)
++    norms = (det_norm, dsi_norm)
++    if min(norms) <= 1e-12:
++        return None, norms
++    return max(-1., min(1., (dot / det_norm) / dsi_norm)), norms
++
++
++def gradvac_coefficient(cosine, target, det_norm, dsi_norm):
++    # Keep the component perpendicular to detection and solve for the parallel one.
++    perpendicular = math.sqrt(max(0., 1. - cosine**2))
++    if cosine >= target or perpendicular <= 1e-6:
++        return 0., cosine
++    parallel_delta = target * perpendicular / math.sqrt(1. - target**2) - cosine
++    parallel_delta = min(1., max(0., parallel_delta))
++    parallel = cosine + parallel_delta
++    corrected_cosine = parallel / math.hypot(parallel, perpendicular)
++    return parallel_delta * dsi_norm / det_norm, corrected_cosine
++
++
++def predict_sgd_terms(g_det, g_dsi, learning_rates):
++    terms = []
++    for det, dsi, lr in zip(g_det, g_dsi, learning_rates):
++        if det is not None and lr > 0:
++            cross = (det * dsi).sum() if dsi is not None else det.new_zeros(())
++            terms.append(lr * torch.stack((det.square().sum(), cross)))
++    if not terms:
++        return 0., 0.
++    return tuple(torch.stack(terms).sum(dim=0).tolist())
++
++
++def predictive_multiplier(previous, gam_weight, det_energy, cross):
++    if gam_weight <= 0 or det_energy <= 1e-12 or not all(map(math.isfinite, (det_energy, cross))):
++        return previous, 0.
++    candidates = (0.5, 0.75, 1., 1.25, 1.5)
++    # Normalize the Taylor change by the predicted detection-only descent.
++    # Its constant term cancels when comparing the candidates.
++    def score(multiplier):
++        return (-gam_weight * multiplier * cross / det_energy
++                + 0.25 * (multiplier - 1.)**2 + 0.10 * (multiplier - previous)**2)
++
++    available = (m for m in candidates if abs(m - previous) <= 0.25)
++    selected = min(available, key=lambda m: (score(m), abs(m - 1.)))
++    predicted_delta = -det_energy - gam_weight * selected * cross
++    return selected, predicted_delta
++
++
++class GAMExperiment:
++    def __init__(self, cfg):
++        self.mode = cfg.get('mode', 'original')
++        if self.mode not in {'original', 'A', 'B', 'C', 'D'}:
++            raise ValueError(f'Unknown GAM experiment {self.mode!r}')
++        self.enabled = self.mode != 'original'
++        self.probe_every = int(cfg.get('probe_every', 1 if self.mode in {'B', 'C'} else 20))
++        if self.probe_every < 0 or (self.mode != 'A' and self.enabled and self.probe_every == 0):
++            raise ValueError('B, C and D require probe_every >= 1. Other modes allow zero.')
++        self.state = {}
++        self.parameters = ()
++        self.probe_count = 0
++        self.probe_seconds = 0.
++        self.probe_records = []
++
++    def state_dict(self):
++        return {'mode': self.mode, 'values': dict(self.state)}
++
++    def load_state_dict(self, state):
++        if state['mode'] != self.mode:
++            raise ValueError('Resume requires the same GAM mode. Use tuning for a fresh run.')
++        self.state = dict(state['values'])
++
++    def start_epoch(self, model, optimizer=None):
++        if self.enabled:
++            self.parameters = tuple(p for name, p in model.named_parameters()
++                                    if p.requires_grad and is_aifi(name))
++            if not self.parameters:
++                raise ValueError('No trainable AIFI parameters matched encoder.encoder.')
++        if self.mode == 'D':
++            self.optimizer = optimizer
++        self.probe_count = 0
++        self.probe_seconds = 0.
++        self.probe_records = []
++
++    def losses(self, criterion, outputs, targets, metas, scaler, metrics):
++        if not self.enabled:
++            return criterion(outputs, targets, **metas), None
++
++        losses, dsi = criterion(outputs, targets, return_raw_distill=True, **metas)
++        if dsi is None:
++            raise ValueError('GAM experiments require the DSI loss.')
++        detection = sum(value for key, value in losses.items() if not key.startswith('loss_distill'))
++        weight = criterion.weight_dict['loss_distill']
++        correction = None
++        effective = weight
++        probe = self.probe_every and metas['global_step'] % self.probe_every == 0
++        if probe:
++            started = time.perf_counter()
++            scale = scaler.get_scale() if scaler is not None else 1.
++            g_det, g_dsi = objective_gradients(detection, dsi, self.parameters, scale)
++            cosine, norms = gradient_geometry(g_det, g_dsi)
++            self.probe_count += 1
++            record = {'step': metas['global_step'], 'cosine': cosine}
++            if norms is not None:
++                metrics.update(aifi_det_l2=norms[0], aifi_dsi_l2=norms[1])
++                record.update(det_l2=norms[0], dsi_l2=norms[1])
++            if cosine is not None:
++                metrics.update(aifi_cosine=cosine, aifi_conflict=float(cosine < 0))
++                if self.mode == 'B':
++                    effective = weight * (1. + 0.5 * cosine)
++                    losses['loss_distill'] = torch.nan_to_num(dsi * effective, nan=0.)
++                elif self.mode == 'C':
++                    prior = self.state.get('aifi_cosine_ema', cosine)
++                    target = max(-0.95, min(0.95, prior))
++                    coefficient, after = gradvac_coefficient(cosine, target, *norms)
++                    self.state['aifi_cosine_ema'] = 0.95 * prior + 0.05 * cosine
++                    after = after if weight > 0 else cosine
++                    metrics.update(aifi_cosine_after=after, aifi_alignment_target=target,
++                                   aifi_surgery=float(coefficient > 0 and weight > 0))
++                    record.update(cosine_after=after, target=target)
++                    if coefficient > 0 and weight > 0:
++                        correction = (weight * coefficient, g_det, g_dsi)
++                elif self.mode == 'D':
++                    group_by_param = {id(p): group for group in self.optimizer.param_groups
++                                      for p in group['params']}
++                    learning_rates = [group_by_param[id(p)]['lr'] for p in self.parameters]
++                    terms = predict_sgd_terms(g_det, g_dsi, learning_rates)
++                    previous = self.state.get('multiplier', 1.)
++                    chosen, delta = predictive_multiplier(previous, weight, *terms)
++                    self.state['multiplier'] = chosen
++                    metrics.update(predicted_det_delta=delta)
++                    record.update(multiplier=chosen, predicted_det_delta=delta)
++            record['lambda_gam'] = weight
++            self.probe_records.append(record)
++            self.probe_seconds += time.perf_counter() - started
++
++        det_value = detection.detach().item()
++        dsi_value = dsi.detach().item()
++        if self.mode == 'D':
++            effective = weight * self.state.get('multiplier', 1.)
++            if effective != weight:
++                losses['loss_distill'] = torch.nan_to_num(dsi * effective, nan=0.)
++            if math.isfinite(det_value):
++                previous = self.state.get('det_ema', det_value)
++                trend = det_value - previous
++                self.state['det_ema'] = 0.95 * previous + 0.05 * det_value
++                metrics.update(controller_det_trend=trend)
++                if probe:
++                    record.update(det_loss=det_value, det_trend=trend,
++                                  dsi_loss=dsi_value if math.isfinite(dsi_value) else None,
++                                  epoch_progress=(metas['step'] + 1) / metas['epoch_step'])
++        if probe:
++            record['lambda_effective'] = effective
++        metrics.update(loss_det=det_value, loss_dsi_raw=dsi_value,
++                       gam_lambda=weight, dsi_lambda_effective=effective)
++        return losses, correction
++
++    @torch.no_grad()
++    def apply_correction(self, correction, scaler):
++        if correction is None:
++            return
++        coefficient, g_det, g_dsi = correction
++        scale = scaler.get_scale() if scaler is not None else 1.
++        for parameter, det, dsi in zip(self.parameters, g_det, g_dsi):
++            if det is not None and dsi is not None:
++                parameter.grad.add_(det, alpha=coefficient * scale)
