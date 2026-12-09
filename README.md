@@ -13,9 +13,9 @@ I did not invent RT-DETRv4, DSI or GAM. The changes here are experiments on top 
 | Run | Change on shared AIFI gradients | Inspired by |
 |---|---|---|
 | A | Control: the upstream GAM, with passive gradient logging every 20 steps | RT-DETRv4 |
-| B | λ_eff = λ (1 + 0.5 cos), where cos compares detection and DSI gradients | GradNorm, gradient surgery |
+| B | λ_eff = λ (1 + 0.5 cos), where cos compares detection and DSI gradients | Gradient-cosine weighting [15] |
 | C | One-sided Gradient Vaccine: rotate the DSI gradient toward detection when cos falls below its running average | PCGrad, Gradient Vaccine |
-| D | Every 20 steps, pick a λ multiplier from {0.5, ..., 1.5} using a one-step SGD prediction of detection loss | GDMD, model predictive control |
+| D | Every 20 steps, pick a λ multiplier from {0.5, ..., 1.5} using a one-step SGD prediction of detection loss | GDMD [5]; one-step estimate as in [14]; loosely model predictive control [13] |
 
 ## Results
 
@@ -50,8 +50,8 @@ I did not invent RT-DETRv4, DSI or GAM. The changes here are experiments on top 
 
 ![Diagnostics](figures/diagnostics_ap.png)
 
-- Changed batch norm statistics alone cost 1.65 AP, so they are a substantial part of the loss but not all of it.
-- The gentler recipe avoids nearly all the loss. It changes three things at once, so it does not isolate a cause, and it does not beat the pretrained model. It may help mostly because the model moves less.
+- Changed batch norm statistics alone cost 1.65 AP, so they are a substantial part of the loss but not all of it (65 of 79 classes went down; class-resampling interval for the difference excludes zero). The check does not separate the batch size of 2 from the effect of augmented inputs.
+- The gentler recipe avoids nearly all the loss (75 of 79 classes up against the original A; 0.26 AP below the pretrained model, with a class-resampling interval of −0.62 to +0.11). It changes three things at once, so it does not isolate a cause, and it does not beat the pretrained model. It may help mostly because the model moves less.
 - It also woke up GAM: the AIFI gradient share fell to 7.5 to 8.0%, below the dead band, so λ went from 5 to 8.4 to 13.2 over the three epochs.
 - One seed. The run was interrupted during the third epoch and resumed from the end of the second. B to D were not rerun with this recipe.
 
@@ -127,13 +127,14 @@ To retrain, open the notebook on a Colab GPU. You need to supply the RT-DETRv4-S
 
 ## Limitations and next steps
 
-- One seed per configuration, three epochs, 3,000 training images, 1,000 held-out images.
+- One seed per configuration, three epochs, 3,000 training images, 1,000 held-out images. The paper's gains were measured over full training.
+- Held-out annotations use box area and no crowd flags, so absolute values are not directly comparable with published ones.
 - Of the original runs, only the four short-decay ones were scored on held-out images.
 - The gentler recipe changes batch norm, learning rate and warm-up together, and GAM behaved differently under it.
 - B to D were not rerun with the gentler recipe.
 - There is no run without distillation, so its share of the effect is unknown.
 
-Next I would repeat A and C with three seeds each on the gentler recipe, separate its three changes, add a run without distillation, and rescale D's penalties so that it can act.
+Next I would repeat A and C with three seeds each on the gentler recipe and score them on all of val2017 with the official annotations, change batch norm, learning rate and warm-up one at a time, add a run without distillation, and rescale D's penalties so that it can act.
 
 ## References
 
@@ -147,12 +148,15 @@ Next I would repeat A and C with three seeds each on the gentler recipe, separat
 8. Zhao et al. [DETRs Beat YOLOs on Real-time Object Detection](https://arxiv.org/abs/2304.08069). CVPR 2024.
 9. Peng et al. [D-FINE](https://arxiv.org/abs/2410.13842). ICLR 2025.
 10. Huang et al. [DEIM: DETR with Improved Matching for Fast Convergence](https://arxiv.org/abs/2412.04234). CVPR 2025.
-
-Code: [RT-DETRs/RT-DETRv4](https://github.com/RT-DETRs/RT-DETRv4), [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3).
+11. RT-DETRv4 official code: [RT-DETRs/RT-DETRv4](https://github.com/RT-DETRs/RT-DETRv4); DINOv3 code: [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3).
+12. [finedet/coco2017](https://huggingface.co/datasets/finedet/coco2017) dataset.
+13. Mayne et al. [Constrained model predictive control: Stability and optimality](https://doi.org/10.1016/S0005-1098(99)00214-9). Automatica 36(6), 2000.
+14. X. Lin et al. [Adaptive Auxiliary Task Weighting for Reinforcement Learning](https://papers.nips.cc/paper_files/paper/2019/hash/0e900ad84f63618452210ab8baae0218-Abstract.html). NeurIPS 2019.
+15. Du et al. [Adapting Auxiliary Losses Using Gradient Similarity](https://arxiv.org/abs/1812.02224). arXiv:1812.02224.
 
 ## Use of AI tools
 
-I used ChatGPT to learn the method and, at my direction, to implement code changes. I chose the research question, the constraints and which runs to do. Claude helped analyze the saved logs, organize this repository and draft the writing.
+I used ChatGPT to learn the method and, at my direction, to implement code changes. I chose the research question, the constraints and which runs to do. Claude helped design variant D, analyze the saved logs, organize this repository and draft the writing.
 
 ## License
 
